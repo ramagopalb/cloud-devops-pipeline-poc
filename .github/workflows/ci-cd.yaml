@@ -1,0 +1,291 @@
+# =============================================================================
+# Cloud DevOps Pipeline POC — GitHub Actions CI/CD Pipeline
+# =============================================================================
+# Multi-stage pipeline for building, testing, and deploying the application:
+#   1. Lint   — Terraform validate, Helm lint, Python linting
+#   2. Build  — Docker multi-stage build and push to Amazon ECR
+#   3. Deploy — Helm upgrade to EKS cluster
+#   4. Smoke  — Post-deployment health verification
+# =============================================================================
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+
+# Prevent concurrent deployments to the same environment
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Environment variables used across all jobs
+env:
+  AWS_REGION: eu-west-2
+  EKS_CLUSTER_NAME: cloud-devops-pipeline-cluster
+  ECR_REPOSITORY: cloud-devops-pipeline-poc
+  HELM_RELEASE_NAME: webapp
+  HELM_NAMESPACE: default
+
+jobs:
+  # ===========================================================================
+  # Stage 1: Lint — Validate all configuration files
+  # ===========================================================================
+  lint:
+    name: Lint & Validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ----- Terraform Validation -----
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.5.7"
+
+      - name: Terraform Format Check
+        working-directory: terraform
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init
+        working-directory: terraform
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        working-directory: terraform
+        run: terraform validate
+
+      # ----- Helm Lint -----
+      - name: Setup Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: "v3.13.0"
+
+      - name: Helm Lint
+        run: helm lint helm/webapp/
+
+      # ----- Python Linting -----
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install linting dependencies
+        run: pip install flake8
+
+      - name: Lint Python code
+        run: flake8 app/ tests/ --max-line-length=120 --exclude=__pycache__
+
+      # ----- Shell Script Lint -----
+      - name: Lint bash scripts
+        run: |
+          sudo apt-get install -y shellcheck
+          shellcheck scripts/*.sh
+
+  # ===========================================================================
+  # Stage 2: Build — Docker build and push to ECR
+  # ===========================================================================
+  build:
+    name: Build & Push Image
+    runs-on: ubuntu-latest
+    needs: lint
+    # Only build on pushes to main (not PRs)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ----- AWS Authentication -----
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ----- ECR Login -----
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ----- Generate Image Tag -----
+      - name: Generate image metadata
+        id: meta
+        run: |
+          IMAGE_TAG="${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}"
+          echo "tags=${IMAGE_TAG}" >> $GITHUB_OUTPUT
+          echo "Image tag: ${IMAGE_TAG}"
+
+      # ----- Docker Build -----
+      - name: Build Docker image
+        run: |
+          docker build \
+            --tag ${{ steps.meta.outputs.tags }} \
+            --build-arg BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ") \
+            --build-arg GIT_COMMIT=${{ github.sha }} \
+            --file Dockerfile \
+            .
+
+      # ----- Run Container Tests -----
+      - name: Run container smoke test
+        run: |
+          # Start the container in background
+          docker run -d --name test-container -p 5000:5000 ${{ steps.meta.outputs.tags }}
+          # Wait for the container to start
+          sleep 5
+          # Verify health endpoint
+          curl -f http://localhost:5000/health || exit 1
+          # Verify readiness endpoint
+          curl -f http://localhost:5000/ready || exit 1
+          # Clean up
+          docker stop test-container
+          docker rm test-container
+          echo "Container smoke tests passed."
+
+      # ----- Push to ECR -----
+      - name: Push image to ECR
+        run: docker push ${{ steps.meta.outputs.tags }}
+
+  # ===========================================================================
+  # Stage 3: Deploy — Helm upgrade to EKS
+  # ===========================================================================
+  deploy:
+    name: Deploy to EKS
+    runs-on: ubuntu-latest
+    needs: build
+    environment: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ----- AWS Authentication -----
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ----- Configure kubectl -----
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --region ${{ env.AWS_REGION }} \
+            --name ${{ env.EKS_CLUSTER_NAME }}
+
+      # ----- Setup Helm -----
+      - name: Setup Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: "v3.13.0"
+
+      # ----- Deploy Application -----
+      - name: Deploy with Helm
+        run: |
+          helm upgrade --install ${{ env.HELM_RELEASE_NAME }} helm/webapp/ \
+            --namespace ${{ env.HELM_NAMESPACE }} \
+            --set image.tag=${{ github.sha }} \
+            --set image.repository=${{ needs.build.outputs.image_tag }} \
+            --wait \
+            --timeout 300s \
+            --atomic
+
+      # ----- Verify Deployment -----
+      - name: Verify deployment rollout
+        run: |
+          kubectl rollout status deployment/${{ env.HELM_RELEASE_NAME }}-webapp \
+            --namespace ${{ env.HELM_NAMESPACE }} \
+            --timeout=120s
+
+      - name: Display deployment status
+        run: |
+          echo "=== Pods ==="
+          kubectl get pods -n ${{ env.HELM_NAMESPACE }} -l app.kubernetes.io/instance=${{ env.HELM_RELEASE_NAME }}
+          echo ""
+          echo "=== Services ==="
+          kubectl get svc -n ${{ env.HELM_NAMESPACE }} -l app.kubernetes.io/instance=${{ env.HELM_RELEASE_NAME }}
+          echo ""
+          echo "=== HPA ==="
+          kubectl get hpa -n ${{ env.HELM_NAMESPACE }}
+
+  # ===========================================================================
+  # Stage 4: Smoke Test — Post-deployment verification
+  # ===========================================================================
+  smoke-test:
+    name: Post-Deploy Smoke Test
+    runs-on: ubuntu-latest
+    needs: deploy
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ----- AWS Authentication -----
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --region ${{ env.AWS_REGION }} \
+            --name ${{ env.EKS_CLUSTER_NAME }}
+
+      # ----- Health Check via port-forward -----
+      - name: Run smoke tests
+        run: |
+          # Port-forward the service
+          kubectl port-forward \
+            svc/${{ env.HELM_RELEASE_NAME }}-webapp 8080:80 \
+            -n ${{ env.HELM_NAMESPACE }} &
+          PF_PID=$!
+          sleep 5
+
+          echo "=== Testing / endpoint ==="
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/)
+          if [ "$HTTP_CODE" -ne 200 ]; then
+            echo "FAIL: / returned HTTP $HTTP_CODE (expected 200)"
+            kill $PF_PID
+            exit 1
+          fi
+          echo "PASS: / returned HTTP 200"
+
+          echo "=== Testing /health endpoint ==="
+          HEALTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/health)
+          if [ "$HEALTH_CODE" -ne 200 ]; then
+            echo "FAIL: /health returned HTTP $HEALTH_CODE (expected 200)"
+            kill $PF_PID
+            exit 1
+          fi
+          echo "PASS: /health returned HTTP 200"
+
+          echo "=== Testing /ready endpoint ==="
+          READY_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/ready)
+          if [ "$READY_CODE" -ne 200 ]; then
+            echo "FAIL: /ready returned HTTP $READY_CODE (expected 200)"
+            kill $PF_PID
+            exit 1
+          fi
+          echo "PASS: /ready returned HTTP 200"
+
+          # Clean up port-forward
+          kill $PF_PID
+          echo ""
+          echo "All smoke tests passed successfully."
+
+      # ----- Notify on failure -----
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "::error::Smoke tests failed. Consider running rollback."
+          echo "Run: ./scripts/rollback.sh ${{ env.HELM_RELEASE_NAME }} ${{ env.HELM_NAMESPACE }}"

@@ -1,0 +1,106 @@
+# =============================================================================
+# Cloud DevOps Pipeline POC — Helm Chart Default Values
+# =============================================================================
+# Default configuration values for the webapp Helm chart.
+# Override these in environment-specific values files or via --set flags.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Container Image
+# -----------------------------------------------------------------------------
+image:
+  repository: "123456789012.dkr.ecr.eu-west-2.amazonaws.com/cloud-devops-pipeline-poc"
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+# -----------------------------------------------------------------------------
+# Replica Configuration
+# -----------------------------------------------------------------------------
+replicaCount: 2
+
+# -----------------------------------------------------------------------------
+# Service Configuration
+# -----------------------------------------------------------------------------
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 5000
+  protocol: TCP
+
+# -----------------------------------------------------------------------------
+# Resource Requests and Limits
+# -----------------------------------------------------------------------------
+# Requests: Minimum resources guaranteed to the container
+# Limits: Maximum resources the container can consume
+resources:
+  requests:
+    cpu: "100m"
+    memory: "128Mi"
+  limits:
+    cpu: "500m"
+    memory: "256Mi"
+
+# -----------------------------------------------------------------------------
+# Health Checks — Liveness and Readiness Probes
+# -----------------------------------------------------------------------------
+
+# Liveness probe: Restarts the container if the health check fails
+livenessProbe:
+  httpGet:
+    path: /health
+    port: 5000
+  initialDelaySeconds: 10
+  periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 3
+  successThreshold: 1
+
+# Readiness probe: Removes the pod from service endpoints if not ready
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: 5000
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+  successThreshold: 1
+
+# -----------------------------------------------------------------------------
+# Horizontal Pod Autoscaler (HPA)
+# -----------------------------------------------------------------------------
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilisationPercentage: 70
+  targetMemoryUtilisationPercentage: 80
+
+# -----------------------------------------------------------------------------
+# Pod Labels and Annotations
+# -----------------------------------------------------------------------------
+labels:
+  app: webapp
+  tier: frontend
+  environment: dev
+
+annotations: {}
+
+# -----------------------------------------------------------------------------
+# Node Selector (optional — uncomment to pin pods to specific nodes)
+# -----------------------------------------------------------------------------
+# nodeSelector:
+#   role: worker
+
+# -----------------------------------------------------------------------------
+# Tolerations (optional — uncomment for tainted nodes)
+# -----------------------------------------------------------------------------
+# tolerations: []
+
+# -----------------------------------------------------------------------------
+# Pod Security Context
+# -----------------------------------------------------------------------------
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000

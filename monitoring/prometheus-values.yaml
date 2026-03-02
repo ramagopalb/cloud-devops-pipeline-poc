@@ -1,0 +1,269 @@
+# =============================================================================
+# Cloud DevOps Pipeline POC — Prometheus Helm Chart Values
+# =============================================================================
+# Configuration for the kube-prometheus-stack Helm chart.
+# Includes custom alerting rules for monitoring the deployed application
+# and cluster health with focus on incident response.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Prometheus Server Configuration
+# -----------------------------------------------------------------------------
+prometheus:
+  prometheusSpec:
+    # Data retention period
+    retention: 7d
+
+    # Resource limits for the Prometheus server
+    resources:
+      requests:
+        cpu: "200m"
+        memory: "512Mi"
+      limits:
+        cpu: "500m"
+        memory: "1Gi"
+
+    # Scrape interval for metrics collection
+    scrapeInterval: "15s"
+    evaluationInterval: "15s"
+
+    # Storage configuration
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 10Gi
+
+# -----------------------------------------------------------------------------
+# Alertmanager Configuration
+# -----------------------------------------------------------------------------
+alertmanager:
+  enabled: true
+  alertmanagerSpec:
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "64Mi"
+      limits:
+        cpu: "100m"
+        memory: "128Mi"
+
+  # Alertmanager routing and receiver configuration
+  config:
+    global:
+      resolve_timeout: 5m
+
+    route:
+      group_by: ['alertname', 'namespace']
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      receiver: 'default-receiver'
+      routes:
+        # Critical alerts get sent immediately
+        - match:
+            severity: critical
+          receiver: 'critical-receiver'
+          group_wait: 10s
+          repeat_interval: 1h
+        # Warning alerts use default timing
+        - match:
+            severity: warning
+          receiver: 'default-receiver'
+
+    receivers:
+      - name: 'default-receiver'
+        # Configure webhook, Slack, or email receivers here
+        # webhook_configs:
+        #   - url: 'https://hooks.slack.com/services/xxx/yyy/zzz'
+      - name: 'critical-receiver'
+        # Configure high-priority notification channel here
+        # pagerduty_configs:
+        #   - service_key: '<pagerduty-service-key>'
+
+# -----------------------------------------------------------------------------
+# Custom Alerting Rules
+# -----------------------------------------------------------------------------
+additionalPrometheusRulesMap:
+  cloud-devops-pipeline-alerts:
+    groups:
+      # -----------------------------------------------------------------
+      # Pod Health Alerts
+      # -----------------------------------------------------------------
+      - name: pod-health
+        rules:
+          # Alert: Pod Restart Looping
+          # Fires when a pod has restarted more than 3 times in 15 minutes
+          # Indicates a crash loop or misconfiguration
+          - alert: PodRestartLooping
+            expr: |
+              increase(kube_pod_container_status_restarts_total[15m]) > 3
+            for: 5m
+            labels:
+              severity: warning
+              team: devops
+            annotations:
+              summary: "Pod {{ $labels.namespace }}/{{ $labels.pod }} is restart-looping"
+              description: >-
+                Pod {{ $labels.pod }} in namespace {{ $labels.namespace }}
+                has restarted {{ $value | printf "%.0f" }} times in the last 15 minutes.
+                Investigate container logs for crash reasons.
+              runbook_url: "https://wiki.internal/runbooks/pod-restart-loop"
+
+          # Alert: Pod Not Ready
+          # Fires when a pod has been in a non-ready state for over 5 minutes
+          - alert: PodNotReady
+            expr: |
+              kube_pod_status_ready{condition="true"} == 0
+            for: 5m
+            labels:
+              severity: warning
+              team: devops
+            annotations:
+              summary: "Pod {{ $labels.namespace }}/{{ $labels.pod }} is not ready"
+              description: >-
+                Pod {{ $labels.pod }} in namespace {{ $labels.namespace }}
+                has been in a non-ready state for more than 5 minutes.
+
+      # -----------------------------------------------------------------
+      # Resource Utilisation Alerts
+      # -----------------------------------------------------------------
+      - name: resource-utilisation
+        rules:
+          # Alert: High CPU Utilisation
+          # Fires when a container's CPU usage exceeds 80% of its limit
+          # for more than 5 minutes — indicates need for scaling or optimisation
+          - alert: HighCPUUtilisation
+            expr: |
+              (
+                sum(rate(container_cpu_usage_seconds_total{container!=""}[5m])) by (namespace, pod, container)
+                /
+                sum(kube_pod_container_resource_limits{resource="cpu"}) by (namespace, pod, container)
+              ) * 100 > 80
+            for: 5m
+            labels:
+              severity: critical
+              team: devops
+            annotations:
+              summary: "High CPU usage on {{ $labels.namespace }}/{{ $labels.pod }}"
+              description: >-
+                Container {{ $labels.container }} in pod {{ $labels.pod }}
+                (namespace: {{ $labels.namespace }}) is using
+                {{ $value | printf "%.1f" }}% of its CPU limit.
+                Consider scaling up or optimising the workload.
+              runbook_url: "https://wiki.internal/runbooks/high-cpu"
+
+          # Alert: High Memory Utilisation
+          # Fires when memory usage exceeds 85% of the limit
+          - alert: HighMemoryUtilisation
+            expr: |
+              (
+                sum(container_memory_working_set_bytes{container!=""}) by (namespace, pod, container)
+                /
+                sum(kube_pod_container_resource_limits{resource="memory"}) by (namespace, pod, container)
+              ) * 100 > 85
+            for: 5m
+            labels:
+              severity: warning
+              team: devops
+            annotations:
+              summary: "High memory usage on {{ $labels.namespace }}/{{ $labels.pod }}"
+              description: >-
+                Container {{ $labels.container }} in pod {{ $labels.pod }}
+                is using {{ $value | printf "%.1f" }}% of its memory limit.
+                Risk of OOMKill if usage continues to grow.
+
+      # -----------------------------------------------------------------
+      # Deployment Health Alerts
+      # -----------------------------------------------------------------
+      - name: deployment-health
+        rules:
+          # Alert: Deployment Replicas Mismatch
+          # Fires when desired replicas do not match available replicas
+          # for more than 10 minutes — indicates a failed rollout or scaling issue
+          - alert: DeploymentReplicasMismatch
+            expr: |
+              kube_deployment_spec_replicas
+              !=
+              kube_deployment_status_available_replicas
+            for: 10m
+            labels:
+              severity: warning
+              team: devops
+            annotations:
+              summary: "Deployment {{ $labels.namespace }}/{{ $labels.deployment }} has replica mismatch"
+              description: >-
+                Deployment {{ $labels.deployment }} in namespace {{ $labels.namespace }}
+                has {{ $value }} desired replicas but not all are available.
+                Check for scheduling issues, resource constraints, or image pull failures.
+              runbook_url: "https://wiki.internal/runbooks/replica-mismatch"
+
+          # Alert: Deployment Rollout Stuck
+          # Fires when a deployment has not completed its rollout within 15 minutes
+          - alert: DeploymentRolloutStuck
+            expr: |
+              kube_deployment_status_observed_generation
+              !=
+              kube_deployment_metadata_generation
+            for: 15m
+            labels:
+              severity: critical
+              team: devops
+            annotations:
+              summary: "Deployment {{ $labels.namespace }}/{{ $labels.deployment }} rollout is stuck"
+              description: >-
+                Deployment {{ $labels.deployment }} in namespace {{ $labels.namespace }}
+                has been rolling out for more than 15 minutes.
+                The rollout may be stuck. Consider running helm rollback.
+
+# -----------------------------------------------------------------------------
+# Grafana Configuration (bundled with kube-prometheus-stack)
+# -----------------------------------------------------------------------------
+grafana:
+  enabled: true
+  adminUser: admin
+  # In production, use a secret reference instead of plaintext
+  adminPassword: "devops-poc-2024"
+
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "200m"
+      memory: "256Mi"
+
+  # Default dashboards
+  dashboardProviders:
+    dashboardproviders.yaml:
+      apiVersion: 1
+      providers:
+        - name: 'custom'
+          orgId: 1
+          folder: 'Cloud DevOps Pipeline'
+          type: file
+          disableDeletion: false
+          editable: true
+          options:
+            path: /var/lib/grafana/dashboards/custom
+
+# -----------------------------------------------------------------------------
+# Node Exporter — Collects host-level metrics
+# -----------------------------------------------------------------------------
+nodeExporter:
+  enabled: true
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "32Mi"
+    limits:
+      cpu: "100m"
+      memory: "64Mi"
+
+# -----------------------------------------------------------------------------
+# kube-state-metrics — Generates metrics about Kubernetes objects
+# -----------------------------------------------------------------------------
+kubeStateMetrics:
+  enabled: true

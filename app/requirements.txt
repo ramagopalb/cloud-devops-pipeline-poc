@@ -1,0 +1,8 @@
+# =============================================================================
+# Cloud DevOps Pipeline POC — Application Dependencies
+# =============================================================================
+# Runtime dependencies for the Flask microservice.
+# Pin versions for reproducible builds.
+# =============================================================================
+
+Flask==3.0.3

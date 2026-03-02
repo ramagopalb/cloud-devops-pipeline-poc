@@ -1,0 +1,36 @@
+# =============================================================================
+# Cloud DevOps Pipeline POC — Helm Chart Metadata
+# =============================================================================
+# Chart definition for the sample web application deployed to EKS.
+# This chart manages the Deployment, Service, and HPA resources.
+# =============================================================================
+
+apiVersion: v2
+name: webapp
+description: >-
+  A Helm chart for deploying a containerised Python Flask web application
+  to Kubernetes with health checks, resource management, and autoscaling.
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+
+# Chart maintainer information
+maintainers:
+  - name: Ram Gopal Reddy Basireddy
+    url: https://github.com/ramagopalb
+
+# Keywords for chart discoverability
+keywords:
+  - flask
+  - python
+  - devops
+  - kubernetes
+  - microservice
+
+# Minimum Kubernetes version required
+kubeVersion: ">=1.25.0-0"
+
+# Source code location
+home: https://github.com/ramagopalb/cloud-devops-pipeline-poc
+sources:
+  - https://github.com/ramagopalb/cloud-devops-pipeline-poc
